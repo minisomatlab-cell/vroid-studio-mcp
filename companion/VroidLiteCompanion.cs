@@ -1,4 +1,4 @@
-// Lightweight in-process companion for vroid-mcp-lite (VRoid Studio 2.16.0, BepInEx 6 IL2CPP).
+// Core in-process companion for vroid-mcp-lite (VRoid Studio 2.16.0, BepInEx 6 IL2CPP).
 // Dormant unless launched with `-vroidLitePort <port>`, so it never interferes with other setups.
 using System;
 using System.Collections;
@@ -32,7 +32,7 @@ using OptionCollection = Il2CppSystem.Collections.Generic.IReadOnlyCollection<VR
 
 namespace VroidLiteCompanion;
 
-[BepInPlugin("local.vroidlite.companion", "VRoid MCP Lite Companion", "1.0.0")]
+[BepInPlugin("local.vroidlite.companion", "VRoid MCP Lite Companion", "2.0.0")]
 [BepInDependency("com.kokokoshka.vroidstudiomcp")]
 public sealed class LitePlugin : BasePlugin
 {
@@ -61,12 +61,10 @@ internal static class LiteHooks
     {
         var harmony = new Harmony("local.vroidlite.companion");
 
-        // 1. Capture active EditRootScreen.ViewModel for native Undo/Redo and EnterToVRMExport.
         var editActivate = typeof(EditRootVm).GetMethod("OnScreenActivate", BindingFlags.Public | BindingFlags.Instance);
         if (editActivate != null)
             harmony.Patch(editActivate, postfix: new HarmonyMethod(typeof(LiteHooks), nameof(OnEditRootActivate)));
 
-        // 2. Capture active VRMExportScreen.ViewModel so we can PopScreen() cleanly after direct export.
         var exportActivate = typeof(VrmExportScreenVm).GetMethod("OnScreenActivate", BindingFlags.Public | BindingFlags.Instance);
         if (exportActivate != null)
             harmony.Patch(exportActivate, postfix: new HarmonyMethod(typeof(LiteHooks), nameof(OnExportScreenActivate)));
@@ -75,19 +73,25 @@ internal static class LiteHooks
         if (exportDeactivate != null)
             harmony.Patch(exportDeactivate, postfix: new HarmonyMethod(typeof(LiteHooks), nameof(OnExportScreenDeactivate)));
 
-        // 3. Studio 2.16.0 compatibility: upstream v1.1.0 EnumerateList misses CustomItemOptions (Option[]).
+        // Studio 2.16.0 compatibility: upstream v1.1.0 EnumerateList misses CustomItemOptions (Option[]).
         var enumList = typeof(VroidStudioMcp.Interop).GetMethod("EnumerateList");
         if (enumList != null)
             harmony.Patch(enumList, prefix: new HarmonyMethod(typeof(LiteHooks), nameof(ReadCustomOptions)));
 
-        // 4. Auto-pick Outfit base template dialog during create_custom_preset.
+        // Auto-pick Outfit base template dialog during create_custom_preset.
         var showDialog = typeof(DialogProviderViewModel).GetMethod("Show", new[] { typeof(DialogViewModelBase) });
         if (showDialog != null)
             harmony.Patch(showDialog, postfix: new HarmonyMethod(typeof(LiteHooks), nameof(ChooseClothingTemplate)));
     }
 
-    private static void OnEditRootActivate(EditRootVm __instance) => ActiveEditRoot = __instance;
+    private static void OnEditRootActivate(EditRootVm __instance)
+    {
+        ActiveEditRoot = __instance;
+        LiteScene.ResetRestPoseCache();
+    }
+
     private static void OnExportScreenActivate(VrmExportScreenVm __instance) => ActiveExportScreen = __instance;
+
     private static void OnExportScreenDeactivate(VrmExportScreenVm __instance)
     {
         if (ReferenceEquals(ActiveExportScreen, __instance)) ActiveExportScreen = null;
@@ -158,7 +162,6 @@ internal sealed class PendingCall
     public readonly ManualResetEventSlim Done = new(false);
     public bool Ok;
     public string BodyJson;
-    public string Error;
 
     public void Succeed(object data)
     {
@@ -170,7 +173,6 @@ internal sealed class PendingCall
     public void Fail(string message)
     {
         Ok = false;
-        Error = message;
         BodyJson = JsonSerializer.Serialize(new { ok = false, error = message });
         Done.Set();
     }
@@ -189,8 +191,7 @@ internal static class LiteHost
         _listener.IgnoreWriteExceptions = true;
         _listener.Start();
         _running = true;
-        var thread = new Thread(AcceptLoop) { IsBackground = true, Name = "VroidLiteCompanionHttp" };
-        thread.Start();
+        new Thread(AcceptLoop) { IsBackground = true, Name = "VroidLiteCompanionHttp" }.Start();
     }
 
     private static void AcceptLoop()
@@ -222,7 +223,7 @@ internal static class LiteHost
             string path = (ctx.Request.Url?.AbsolutePath ?? "/").Trim('/').ToLowerInvariant();
             if (path == "health")
             {
-                WriteJson(resp, 200, JsonSerializer.Serialize(new { ok = true, companion = "vroid-lite", version = "1.0.0" }));
+                WriteJson(resp, 200, JsonSerializer.Serialize(new { ok = true, companion = "vroid-lite", version = "2.0.0" }));
                 return;
             }
 
@@ -237,7 +238,7 @@ internal static class LiteHost
             var call = new PendingCall { Action = path, Payload = doc.RootElement.Clone() };
             Queue.Enqueue(call);
 
-            int timeoutMs = path == "export_vrm" ? 240_000 : 20_000;
+            int timeoutMs = (path == "export_vrm" || path == "verify_vrm") ? 240_000 : 45_000;
             if (!call.Done.Wait(timeoutMs))
             {
                 WriteJson(resp, 504, JsonSerializer.Serialize(new { ok = false, error = $"timeout waiting for {path}" }));
@@ -267,6 +268,7 @@ public sealed class LiteDriver : MonoBehaviour
     public LiteDriver(IntPtr ptr) : base(ptr) { }
 
     private IEnumerator _activeJob;
+    private PendingCall _activeCall;
     private int _lastFrame = -1;
 
     public void Update()
@@ -278,11 +280,17 @@ public sealed class LiteDriver : MonoBehaviour
         {
             try
             {
-                if (!_activeJob.MoveNext()) _activeJob = null;
+                if (!_activeJob.MoveNext())
+                {
+                    _activeJob = null;
+                    _activeCall = null;
+                }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                _activeCall?.Fail(ex.Message);
                 _activeJob = null;
+                _activeCall = null;
             }
             return;
         }
@@ -293,8 +301,23 @@ public sealed class LiteDriver : MonoBehaviour
         {
             if (call.Action == "export_vrm")
             {
+                _activeCall = call;
                 _activeJob = RunExportVrm(call);
-                if (!_activeJob.MoveNext()) _activeJob = null;
+                if (!_activeJob.MoveNext()) { _activeJob = null; _activeCall = null; }
+                return;
+            }
+            if (call.Action == "verify_vrm")
+            {
+                _activeCall = call;
+                _activeJob = LiteScene.RunVerifyVrm(call);
+                if (!_activeJob.MoveNext()) { _activeJob = null; _activeCall = null; }
+                return;
+            }
+            if (call.Action == "pose/sequence")
+            {
+                _activeCall = call;
+                _activeJob = LiteScene.RunPoseSequence(call);
+                if (!_activeJob.MoveNext()) { _activeJob = null; _activeCall = null; }
                 return;
             }
             DispatchSync(call);
@@ -310,6 +333,9 @@ public sealed class LiteDriver : MonoBehaviour
         var p = call.Payload;
         switch (call.Action)
         {
+            case "status":
+                call.Succeed(LiteScene.GetRichStatus());
+                return;
             case "quality":
             {
                 float scale = p.TryGetProperty("render_scale", out var s) ? s.GetSingle() : 1f;
@@ -378,6 +404,24 @@ public sealed class LiteDriver : MonoBehaviour
                 call.Succeed(d.RootElement.Clone());
                 return;
             }
+            case "light":
+                call.Succeed(LiteScene.HandleLight(p));
+                return;
+            case "pose/apply":
+                call.Succeed(LiteScene.ApplyPoseAndCapture(p));
+                return;
+            case "pose/reset":
+                call.Succeed(LiteScene.ResetPose());
+                return;
+            case "surface/pick":
+                call.Succeed(LiteScene.SurfacePick(p));
+                return;
+            case "surface/eval_anchors":
+                call.Succeed(LiteScene.EvalAnchors(p));
+                return;
+            case "surface/project_world":
+                call.Succeed(LiteScene.ProjectWorldPoints(p));
+                return;
             default:
                 throw new ArgumentException($"unknown action '{call.Action}'");
         }
@@ -403,16 +447,8 @@ public sealed class LiteDriver : MonoBehaviour
         string matModeStr = p.TryGetProperty("material_reduction", out var mr) && mr.ValueKind == JsonValueKind.String ? mr.GetString() : "none";
         bool runMeshOpt = false;
 
-        if (string.IsNullOrWhiteSpace(outPath))
-        {
-            call.Fail("path is required");
-            yield break;
-        }
-        if (version != "1.0" && version != "0.0")
-        {
-            call.Fail("version must be '1.0' or '0.0'");
-            yield break;
-        }
+        if (string.IsNullOrWhiteSpace(outPath)) { call.Fail("path is required"); yield break; }
+        if (version != "1.0" && version != "0.0") { call.Fail("version must be '1.0' or '0.0'"); yield break; }
 
         MaterialReductionMode matMode = (matModeStr ?? "none").ToLowerInvariant() switch
         {
@@ -424,11 +460,10 @@ public sealed class LiteDriver : MonoBehaviour
 
         var edit = LiteHooks.ActiveEditRoot;
         var editor = UnityEngine.Object.FindObjectOfType<AvatarEditor>();
-        if (edit == null || editor == null)
-        {
-            call.Fail("no open model in editor");
-            yield break;
-        }
+        if (edit == null || editor == null) { call.Fail("no open model in editor"); yield break; }
+
+        // Ensure pose is reset before exporting so exported avatar is clean.
+        try { LiteScene.ResetPose(); } catch { }
 
         string dir = Path.GetDirectoryName(outPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -436,18 +471,13 @@ public sealed class LiteDriver : MonoBehaviour
         bool enteredExport = false;
         try
         {
-            // Enter native VRM Export screen so PhotoBoothViewModel initializes ExportSettings & PreviewAvatar.
             if (LiteHooks.ActiveExportScreen == null)
             {
                 edit.EnterToVRMExport();
                 enteredExport = true;
             }
         }
-        catch (Exception ex)
-        {
-            call.Fail("EnterToVRMExport failed: " + ex.Message);
-            yield break;
-        }
+        catch (Exception ex) { call.Fail("EnterToVRMExport failed: " + ex.Message); yield break; }
 
         float deadline = Time.realtimeSinceStartup + 30f;
         PhotoBoothViewModel pb = null;
@@ -468,10 +498,8 @@ public sealed class LiteDriver : MonoBehaviour
             yield break;
         }
 
-        // Let the export preview settle for a few frames.
         for (int i = 0; i < 6; i++) yield return null;
 
-        // Apply optional mesh/polygon reduction settings if provided.
         try
         {
             if (p.TryGetProperty("reduce_polygons", out var rp))
@@ -507,20 +535,9 @@ public sealed class LiteDriver : MonoBehaviour
         bool succeeded = false;
         double lastProgress = 0.0;
 
-        var onSuccess = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(new Action(() =>
-        {
-            succeeded = true;
-            finished = true;
-        }));
-        var onFailure = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(new Action(() =>
-        {
-            succeeded = false;
-            finished = true;
-        }));
-        var onProgress = DelegateSupport.ConvertDelegate<Il2CppSystem.Action<double>>(new Action<double>(prog =>
-        {
-            lastProgress = prog;
-        }));
+        var onSuccess = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(new Action(() => { succeeded = true; finished = true; }));
+        var onFailure = DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(new Action(() => { succeeded = false; finished = true; }));
+        var onProgress = DelegateSupport.ConvertDelegate<Il2CppSystem.Action<double>>(new Action<double>(prog => { lastProgress = prog; }));
 
         try
         {
@@ -530,19 +547,10 @@ public sealed class LiteDriver : MonoBehaviour
                 var meta = pb.ExportSettings.VRM10MetaData ?? VRoidStudioExportUtil.BuildDefaultVRM10MetaData();
                 if (!string.IsNullOrWhiteSpace(name)) meta.Name = name;
                 else if (string.IsNullOrWhiteSpace(meta.Name)) meta.Name = Path.GetFileNameWithoutExtension(outPath);
-
                 if (!string.IsNullOrWhiteSpace(modelVersion)) meta.Version = modelVersion;
-
                 if (meta.Authors == null) meta.Authors = new Il2CppSystem.Collections.Generic.List<string>();
-                if (!string.IsNullOrWhiteSpace(author))
-                {
-                    meta.Authors.Clear();
-                    meta.Authors.Add(author);
-                }
-                else if (meta.Authors.Count == 0)
-                {
-                    meta.Authors.Add("VRoid");
-                }
+                if (!string.IsNullOrWhiteSpace(author)) { meta.Authors.Clear(); meta.Authors.Add(author); }
+                else if (meta.Authors.Count == 0) meta.Authors.Add("VRoid");
                 exportRoutine = pb.ExportVRM1(outPath, meta, combineHair, shrinkTexture, matMode, runMeshOpt, onSuccess, onFailure, onProgress);
             }
             else
@@ -550,15 +558,11 @@ public sealed class LiteDriver : MonoBehaviour
                 var meta = pb.ExportSettings.VRM0MetaData ?? VRoidStudioExportUtil.BuildDefaultVRM0MetaData();
                 if (!string.IsNullOrWhiteSpace(name)) meta.title = name;
                 else if (string.IsNullOrWhiteSpace(meta.title)) meta.title = Path.GetFileNameWithoutExtension(outPath);
-
                 if (!string.IsNullOrWhiteSpace(author)) meta.author = author;
                 else if (string.IsNullOrWhiteSpace(meta.author)) meta.author = "VRoid";
-
                 if (!string.IsNullOrWhiteSpace(modelVersion)) meta.version = modelVersion;
-
                 exportRoutine = pb.ExportVRM0(outPath, meta, combineHair, shrinkTexture, matMode, runMeshOpt, onSuccess, onFailure, onProgress);
             }
-
             editor.StartCoroutine(exportRoutine);
         }
         catch (Exception ex)
@@ -569,25 +573,13 @@ public sealed class LiteDriver : MonoBehaviour
         }
 
         float exportDeadline = Time.realtimeSinceStartup + 210f;
-        while (!finished && Time.realtimeSinceStartup < exportDeadline)
-        {
-            yield return null;
-        }
+        while (!finished && Time.realtimeSinceStartup < exportDeadline) yield return null;
 
-        // Return cleanly to the edit screen so the resident session keeps working without reopening.
         TryPopExportScreen(enteredExport);
         for (int i = 0; i < 4; i++) yield return null;
 
-        if (!finished)
-        {
-            call.Fail($"VRM export timed out (last progress {lastProgress:F2})");
-            yield break;
-        }
-        if (!succeeded || !File.Exists(outPath))
-        {
-            call.Fail("native VRM export reported failure or did not write target file");
-            yield break;
-        }
+        if (!finished) { call.Fail($"VRM export timed out (last progress {lastProgress:F2})"); yield break; }
+        if (!succeeded || !File.Exists(outPath)) { call.Fail("native VRM export reported failure or did not write target file"); yield break; }
 
         var fi = new FileInfo(outPath);
         call.Succeed(new
@@ -605,7 +597,6 @@ public sealed class LiteDriver : MonoBehaviour
     private static void TryPopExportScreen(bool entered)
     {
         if (!entered) return;
-        try { LiteHooks.ActiveExportScreen?.PopScreen(); }
-        catch { }
+        try { LiteHooks.ActiveExportScreen?.PopScreen(); } catch { }
     }
 }

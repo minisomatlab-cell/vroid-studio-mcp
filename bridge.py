@@ -1,4 +1,4 @@
-"""Resident private-desktop VRoid Studio bridge for vroid-mcp-lite.
+"""Resident private-desktop VRoid Studio bridge for vroid-mcp-lite v2.0.
 
 Runs VRoid Studio inside a hidden Win32 private desktop (minimized, JobObject-owned),
 so it never steals focus or disturbs the user's interactive desktop.
@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -44,24 +45,24 @@ SECTION_ALIASES = {
     "衣装": "Outfit",
 }
 
-# Bilingual aliases so English or Japanese category names both resolve cleanly on JP/EN Studio.
 CATEGORY_ALIASES = {
-    "face sets": ("face sets", "顔セット"),
-    "eye sets": ("eye sets", "eyes sets", "eye set", "eyes", "目セット"),
-    "eyebrows": ("eyebrows", "brows", "まゆ", "眉"),
-    "eyelids": ("eyelids", "まぶた"),
-    "eyelashes": ("eyelashes", "lashes", "まつげ"),
-    "eyeliner": ("eyeliner", "アイライン"),
+    "face sets": ("face sets", "face", "face outline", "faceoutline", "outline", "jaw", "chin", "顔セット"),
+    "eye sets": ("eye sets", "eyes sets", "eye set", "eyes", "eye", "目セット"),
+    "eyebrows": ("eyebrows", "brows", "eyebrow", "まゆげ", "まゆ", "眉"),
+    "eyelids": ("eyelids", "eyelid", "まぶた"),
+    "eyelashes": ("eyelashes", "eyelash", "lashes", "まつげ"),
+    "eyeliner": ("eyeliner", "eyeline", "アイライン"),
     "irises": ("irises", "iris", "pupils", "瞳"),
-    "eye highlights": ("eye highlights", "highlights", "ハイライト"),
-    "scleras": ("scleras", "whites", "白目"),
+    "eye highlights": ("eye highlights", "highlights", "瞳のハイライト", "ハイライト"),
+    "scleras": ("scleras", "sclera", "whites", "白目"),
     "nose": ("nose", "鼻"),
     "mouth": ("mouth", "口"),
     "mouth inside": ("mouth inside", "口内"),
-    "lips": ("lips", "リップ"),
-    "cheeks": ("cheeks", "blush", "チーク"),
+    "lips": ("lips", "lip", "lipstick", "口紅", "リップ"),
+    "cheeks": ("cheeks", "cheek", "blush", "チーク"),
     "face paint": ("face paint", "makeup", "フェイスペイント"),
     "skin": ("skin", "肌"),
+    "expressions": ("expressions", "expression", "表情編集"),
     "hairstyle sets": ("hairstyle sets", "髪型セット"),
     "front": ("front", "bangs", "前髪"),
     "back": ("back", "後髪", "後ろ髪"),
@@ -120,7 +121,7 @@ class BridgeError(RuntimeError):
 
 
 class StudioBridge:
-    """Single resident background VRoid Studio instance with auto idle shutdown."""
+    """Single resident background VRoid Studio instance with session memory for views/baselines/anchors/branches."""
 
     def __init__(self, studio_dir: Path | None = None, idle_timeout_s: int | None = None):
         self.studio_dir = studio_dir or resolve_studio_dir()
@@ -128,6 +129,9 @@ class StudioBridge:
         self.plugin = self.studio_dir / "BepInEx/plugins/VroidStudioMcp.dll"
         self.companion = self.studio_dir / "BepInEx/plugins/VroidLiteCompanion.dll"
         self.servers_cfg = self.studio_dir / "BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json"
+        self.branch_dir = Path(
+            os.environ.get("VROID_LITE_BRANCH_DIR") or (Path(__file__).resolve().parent / ".branches")
+        ).resolve()
 
         self.idle_timeout_s = int(
             idle_timeout_s if idle_timeout_s is not None else os.environ.get("VROID_LITE_IDLE_SEC", "300")
@@ -156,6 +160,12 @@ class StudioBridge:
         self.last_use = 0.0
         self._recent_owned: set[str] = set()
 
+        # Lightweight in-memory UX state (survives edits, zero disk bloat)
+        self.locked_view: dict | None = None
+        self.baselines: dict[str, dict] = {}       # name -> {image: Image, meta: dict, pupils: ...}
+        self.pose_baselines: dict[str, dict] = {}  # name -> {poses: [...], frames: [(label, Image), ...]}
+        self.landmark_sets: dict[str, dict] = {}   # name -> {anchors: {...}, base_points: {...}, d0: float, ...}
+
     def _is_alive(self) -> bool:
         if not self.process:
             return False
@@ -176,6 +186,10 @@ class StudioBridge:
                 "dirty": self.dirty if alive else False,
                 "quality": dict(self.quality),
                 "idle_timeout_s": self.idle_timeout_s,
+                "locked_view": self.locked_view,
+                "saved_baselines": list(self.baselines.keys()),
+                "saved_pose_baselines": list(self.pose_baselines.keys()),
+                "saved_landmark_sets": list(self.landmark_sets.keys()),
             }
 
     def set_idle_timeout(self, seconds: int) -> None:
@@ -204,20 +218,29 @@ class StudioBridge:
             if win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
             and win32gui.GetClassName(hwnd) == "UnityWndClass"
         ]
-        return wins[0] if len(wins) == 1 else None
+        return wins[0] if wins else None
 
-    def _minimize(self) -> None:
-        import ctypes, win32con, win32gui
+    def _size_hidden_window(self, width: int = 1600, height: int = 1000) -> None:
+        """Keep the window at a clean desktop resolution inside our isolated private Win32 desktop.
+        Because the private desktop is completely invisible on the user's interactive desktop,
+        we do NOT minimize it (minimizing shrinks Unity's 3D preview RenderTexture to ~136px wide)."""
+        import ctypes, win32con
 
         hwnd = self._find_window()
         if not hwnd:
             return
         self.hwnd = hwnd
-        if not win32gui.IsIconic(hwnd):
-            ctypes.windll.user32.ShowWindowAsync(ctypes.c_void_p(int(hwnd)), win32con.SW_SHOWMINNOACTIVE)
-            deadline = time.monotonic() + 3.0
-            while not win32gui.IsIconic(hwnd) and time.monotonic() < deadline:
-                time.sleep(0.05)
+        # Resize without activating (SWP_NOZORDER=0x0004 | SWP_NOACTIVATE=0x0010 | SWP_SHOWWINDOW=0x0040)
+        ctypes.windll.user32.SetWindowPos(
+            ctypes.c_void_p(int(hwnd)),
+            ctypes.c_void_p(0),
+            0,
+            0,
+            int(width),
+            int(height),
+            0x0004 | 0x0010 | 0x0040,
+        )
+        ctypes.windll.user32.ShowWindowAsync(ctypes.c_void_p(int(hwnd)), win32con.SW_SHOWNOACTIVATE)
 
     def _start(self) -> None:
         import psutil, win32con, win32event, win32job, win32process, win32service
@@ -310,13 +333,13 @@ class StudioBridge:
                             {
                                 "protocolVersion": "2025-06-18",
                                 "capabilities": {},
-                                "clientInfo": {"name": "vroid-mcp-lite", "version": "1.0.0"},
+                                "clientInfo": {"name": "vroid-mcp-lite", "version": "2.0.0"},
                             },
                             timeout=3.0,
                         )
                         self.protocol_version = info.get("protocolVersion", "2025-06-18")
                         self._mcp_rpc("notifications/initialized", {}, timeout=3.0, notification=True)
-                        self._minimize()
+                        self._size_hidden_window(1600, 1000)
                         self.last_use = time.monotonic()
                         self.in_edit = False
                         self.dirty = False
@@ -370,8 +393,6 @@ class StudioBridge:
                     self.desktop = None
                 self._clean_recent_temp_entries()
                 if self.temp_dir and self.temp_dir.exists():
-                    import shutil
-
                     shutil.rmtree(self.temp_dir, ignore_errors=True)
                 self.temp_dir = None
                 self.pid = 0
@@ -383,7 +404,6 @@ class StudioBridge:
                 self.cache.clear()
 
     def _clean_recent_temp_entries(self) -> None:
-        """Remove any temporary shadow paths created by this session from Studio's recent file list."""
         if not self._recent_owned:
             return
         owned = set(self._recent_owned)
@@ -464,7 +484,7 @@ class StudioBridge:
 
     # ---------- Companion HTTP RPC ----------
 
-    def companion_call(self, endpoint: str, payload: dict | None = None, *, timeout: float = 30.0):
+    def companion_call(self, endpoint: str, payload: dict | None = None, *, timeout: float = 45.0):
         with self.lock:
             self.ensure_started()
             if not self.companion.is_file():
@@ -525,7 +545,7 @@ class StudioBridge:
             if is_temp:
                 self._recent_owned.add(os.path.normcase(os.path.normpath(str(p))))
             self.mcp_call("open", {"path": str(p)}, timeout=90.0)
-            self._minimize()
+            self._size_hidden_window()
             self.in_edit = True
             self.dirty = False
             self.working_path = p
@@ -544,7 +564,7 @@ class StudioBridge:
             if st.get("in_edit"):
                 self.mcp_call("main_menu")
             res = self.mcp_call("create", {"gender": g}, timeout=90.0)
-            self._minimize()
+            self._size_hidden_window()
             self.in_edit = True
             self.dirty = True
             self.current_path = None
@@ -565,18 +585,17 @@ class StudioBridge:
                     self.current_path = target
                     self.dirty = False
                 self.working_path = target
-                self._minimize()
+                self._size_hidden_window()
                 return target
             if not self.current_path:
                 raise BridgeError("Model has no file path yet (created via `new`). Provide `path` to save.")
             self.mcp_call("save", {"path": str(self.current_path)}, timeout=60.0)
             self.working_path = self.current_path
             self.dirty = False
-            self._minimize()
+            self._size_hidden_window()
             return self.current_path
 
     def ensure_disk_snapshot(self) -> Path:
-        """Return a .vroid on disk reflecting the exact current in-memory Studio state."""
         with self.lock:
             self.require_model()
             if not self.dirty and self.working_path and self.working_path.is_file():
@@ -607,23 +626,17 @@ class StudioBridge:
         raw = category.strip()
         low = raw.casefold()
 
-        # 1. Exact case-insensitive match
         for n in names:
             if n.casefold() == low:
                 return sec, n
-
-        # 2. Bilingual alias match
         for alias_group in CATEGORY_ALIASES.values():
             if low in alias_group:
                 for n in names:
                     if n.casefold() in alias_group:
                         return sec, n
-
-        # 3. Substring match
         subs = [n for n in names if low in n.casefold()]
         if len(subs) == 1:
             return sec, subs[0]
-
         raise BridgeError(f"Category '{category}' not found in {sec}. Available: {names}")
 
     def get_tab(self, section: str, category: str, *, refresh: bool = False) -> tuple[str, str, dict]:
@@ -655,7 +668,6 @@ class StudioBridge:
                 return dict(self.quality)
             self.companion_call("quality", target)
             self.quality = target
-            # VRoid rebuilds preview RenderTexture on next model open; preserve any unsaved edits transparently!
             if self.in_edit:
                 snap = self.ensure_disk_snapshot()
                 was_dirty = self.dirty
@@ -665,17 +677,48 @@ class StudioBridge:
                 self.dirty = was_dirty
             return dict(self.quality)
 
+    def apply_camera_spec(self, spec: dict) -> dict:
+        """Apply a deterministic camera/light/pose lock spec."""
+        self.require_model()
+        cam_state = None
+        if spec.get("reset", True):
+            cam_state = self.mcp_call("camera", {"action": "reset"})
+        if spec.get("region"):
+            cam_state = self.mcp_call(
+                "camera", {"action": "frame", "region": spec["region"], "angle": spec.get("angle", "front")}
+            )
+        if spec.get("projection"):
+            proj = spec["projection"]
+            if proj == "toggle":
+                cam_state = self.mcp_call("camera", {"action": "projection"})
+            else:
+                cur = cam_state or self.mcp_call("camera", {"action": "probe"})
+                if cur.get("projection") != proj:
+                    cam_state = self.mcp_call("camera", {"action": "projection"})
+                else:
+                    cam_state = cur
+        if spec.get("angles"):
+            cam_state = self.mcp_call("camera", {"action": "angles", "x": float(spec["angles"][0]), "y": float(spec["angles"][1])})
+        if spec.get("zoom") is not None:
+            cam_state = self.mcp_call("camera", {"action": "zoom", "value": float(spec["zoom"])})
+        if spec.get("pan"):
+            cam_state = self.mcp_call("camera", {"action": "pan", "x": float(spec["pan"][0]), "y": float(spec["pan"][1])})
+        if spec.get("light"):
+            self.companion_call("light", spec["light"])
+        if cam_state is None:
+            cam_state = self.mcp_call("camera", {"action": "probe"})
+        return cam_state
+
     def screenshot(self) -> Image.Image:
         with self.lock:
             self.require_model()
-            self._minimize()
+            self._size_hidden_window()
             im = self.mcp_call("screenshot", {"mode": "inline"})
             if not isinstance(im, Image.Image):
                 raise BridgeError("screenshot did not return an image")
             return im
 
     def preset_thumbnails(self, section: str, category: str, indexes: list[int]) -> dict[int, Image.Image]:
-        """Fetch up to N thumbnails, automatically chunking to upstream's 12-item limit."""
         images: dict[int, Image.Image] = {}
         for i in range(0, len(indexes), 12):
             chunk = indexes[i : i + 12]

@@ -43,6 +43,7 @@ def build(studio_dir: Path = DEFAULT_STUDIO) -> Path:
             "System.Runtime",
             "System.Collections",
             "System.Collections.Concurrent",
+            "System.Linq",
             "System.Text.Json",
             "System.Memory",
             "System.IO",
@@ -66,13 +67,18 @@ def build(studio_dir: Path = DEFAULT_STUDIO) -> Path:
         studio_dir / "BepInEx/interop": [
             "Il2Cppmscorlib",
             "UnityEngine.CoreModule",
+            "UnityEngine.AnimationModule",
+            "UnityEngine.ImageConversionModule",
             "UnityEngine.UI",
             "UnityEngine.UIModule",
             "VRoid.Studio",
             "VRoid.UI",
             "VRoidStudio",
+            "VRoidCore",
             "VRM",
             "VRM10",
+            "UniGLTF",
+            "UniHumanoid",
         ],
     }
 
