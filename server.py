@@ -1,8 +1,10 @@
-"""vroid-mcp-lite: Ultra-lightweight, AI-friendly background MCP server for VRoid Studio (8 tools)."""
+"""Independent 12-tool stdio MCP for the installed VRoid Studio player."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+from pathlib import Path
 import json
 
 from mcp import types
@@ -11,7 +13,8 @@ from mcp.server.stdio import stdio_server
 
 from bridge import BridgeError, StudioBridge
 from imaging import to_b64_png
-from tools import LiteTools
+from workbench import Workbench
+from schemas import extend
 
 SECTION = {"type": "string", "description": "Face, Hairstyle, Body, or Outfit (case-insensitive / JP aliases supported)."}
 SNAP_PROP = {
@@ -194,20 +197,16 @@ TOOL_DEFS = [
     ),
 ]
 
-service = Server(
-    "vroid-lite",
-    version="1.0.0",
-    instructions=(
-        "Lightweight background VRoid Studio MCP (8 tools). Studio launches automatically inside a hidden private desktop "
-        "and stays resident across calls without disturbing the user. Workflow: project(open|new) -> inspect / browse_presets "
-        "-> edit (supports multi-preset, batch params/colors, relative '+0.1'/'-0.1' deltas, and auto snap) -> snap (multi-view "
-        "grid or free camera) -> texture (whole-layer PNG export/replace) -> project(save) / export_vrm. "
-        "No project_id, request_id, or revision tracking is needed."
-    ),
-)
+extend(TOOL_DEFS)
+service = Server("vroid-lite-codex",version="2.0.0",instructions=(
+    "Open a model with project. compare sets a baseline or image/video reference. "
+    "edit accepts Chinese/English semantic names, constraints and relative deltas. "
+    "measure, texture, motion and strand share the active model, portrait and markers. "
+    "project branches are small native deltas. export_vrm returns actual reloaded-avatar tests."
+))
 
 bridge = StudioBridge()
-tools = LiteTools(bridge)
+tools = Workbench(bridge)
 
 
 @service.list_tools()
@@ -237,6 +236,10 @@ async def call_tool(name: str, arguments: dict):
         b64, size = to_b64_png(image, max_side=1400)
         blocks.append(types.ImageContent(type="image", mimeType="image/png", data=b64))
         blocks.append(types.TextContent(type="text", text=f"Image {size[0]}x{size[1]}"))
+    if arguments.get("animation"):
+        switch=data.get("comparison",data).get("switch_path")
+        if switch:
+            blocks.append(types.ImageContent(type="image",mimeType="image/png",data=base64.b64encode(Path(switch).read_bytes()).decode("ascii")))
     return types.CallToolResult(content=blocks, isError=False)
 
 

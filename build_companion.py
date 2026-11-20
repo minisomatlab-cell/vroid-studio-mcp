@@ -1,4 +1,4 @@
-"""Compile companion/VroidLiteCompanion.cs offline against the local VRoid Studio IL2CPP interop assemblies."""
+"""Compile companion/VroidLiteCodexCompanion.cs offline against the local VRoid Studio IL2CPP interop assemblies."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 DEFAULT_STUDIO = Path(
-    os.environ.get("VROID_LITE_STUDIO_DIR")
+    os.environ.get("VROID_LITE_CODEX_STUDIO_DIR")
     or r"D:\youxi\zjs\vroid-studio-mcp\.runtime\Studio-2.16.0"
 )
 
@@ -19,7 +19,7 @@ DEFAULT_STUDIO = Path(
 def find_csc() -> tuple[str, Path]:
     dotnet = shutil.which("dotnet")
     if not dotnet:
-        raise RuntimeError(".NET SDK (`dotnet`) is required to compile VroidLiteCompanion.dll")
+        raise RuntimeError(".NET SDK (`dotnet`) is required to compile VroidLiteCodexCompanion.dll")
     sdks = subprocess.check_output([dotnet, "--list-sdks"], encoding="utf8")
     rows = re.findall(r"^([\w.+-]+) \[(.+?)\]$", sdks, re.M)
     if not rows:
@@ -65,7 +65,7 @@ def build(studio_dir: Path = DEFAULT_STUDIO) -> Path:
         plugins_dir: ["VroidStudioMcp"],
         studio_dir / "BepInEx/interop": [
             "Il2Cppmscorlib",
-            "UnityEngine.CoreModule",
+            "UnityEngine.CoreModule", "UnityEngine.AnimationModule", "UnityEngine.ImageConversionModule", "UnityEngine.PhysicsModule", "VRoidCore", "VRoidCore.Protobuf", "UniGLTF", "Xamarin.Forms.Core", "Mux", "VRoid.App", "UniHumanoid",
             "UnityEngine.UI",
             "UnityEngine.UIModule",
             "VRoid.Studio",
@@ -76,12 +76,13 @@ def build(studio_dir: Path = DEFAULT_STUDIO) -> Path:
         ],
     }
 
-    target = plugins_dir / "VroidLiteCompanion.dll"
+    from private_host import prepare
+    target = prepare(studio_dir) / "plugins" / "VroidLiteCodexCompanion.dll"
     sources = sorted((Path(__file__).resolve().parent / "companion").glob("*.cs"))
     if not sources:
         raise FileNotFoundError("No C# sources under companion/")
 
-    with tempfile.TemporaryDirectory(prefix="vroid-lite-build-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vroid-lite-codex-build-") as tmp:
         output = Path(tmp) / target.name
         cmd = [
             dotnet,
@@ -100,7 +101,7 @@ def build(studio_dir: Path = DEFAULT_STUDIO) -> Path:
                 if dll.is_file():
                     cmd.append(f"-reference:{dll}")
         cmd.extend(str(p) for p in sources)
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             raise RuntimeError(f"Compilation failed:\n{res.stdout}\n{res.stderr}")
         staged = target.with_suffix(".dll.new")

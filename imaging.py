@@ -28,7 +28,7 @@ def to_png_bytes(im: Image.Image, max_side: int | None = 1280) -> tuple[bytes, t
         out = im.copy()
         out.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    out.save(buf, "PNG", optimize=True)
+    out.save(buf, "PNG", compress_level=3)
     return buf.getvalue(), out.size
 
 

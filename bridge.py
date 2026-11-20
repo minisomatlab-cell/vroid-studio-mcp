@@ -23,6 +23,7 @@ import urllib.request
 import uuid
 
 from PIL import Image
+from private_host import HOST, prepare
 
 DEFAULT_STUDIO_CANDIDATES = (
     Path(r"D:\youxi\zjs\vroid-studio-mcp\.runtime\Studio-2.16.0"),
@@ -86,17 +87,17 @@ CATEGORY_ALIASES = {
 
 
 def resolve_studio_dir() -> Path:
-    env = os.environ.get("VROID_LITE_STUDIO_DIR")
+    env = os.environ.get("VROID_LITE_CODEX_STUDIO_DIR")
     if env:
         p = Path(env).expanduser().resolve()
         if (p / "VRoidStudio.exe").is_file():
             return p
-        raise FileNotFoundError(f"VROID_LITE_STUDIO_DIR does not contain VRoidStudio.exe: {p}")
+        raise FileNotFoundError(f"VROID_LITE_CODEX_STUDIO_DIR does not contain VRoidStudio.exe: {p}")
     for cand in DEFAULT_STUDIO_CANDIDATES:
         if (cand / "VRoidStudio.exe").is_file():
             return cand.resolve()
     raise FileNotFoundError(
-        "No BepInEx-enabled VRoid Studio directory found. Set VROID_LITE_STUDIO_DIR or run setup.ps1."
+        "No BepInEx-enabled VRoid Studio directory found. Set VROID_LITE_CODEX_STUDIO_DIR or run setup.ps1."
     )
 
 
@@ -126,11 +127,11 @@ class StudioBridge:
         self.studio_dir = studio_dir or resolve_studio_dir()
         self.exe = self.studio_dir / "VRoidStudio.exe"
         self.plugin = self.studio_dir / "BepInEx/plugins/VroidStudioMcp.dll"
-        self.companion = self.studio_dir / "BepInEx/plugins/VroidLiteCompanion.dll"
-        self.servers_cfg = self.studio_dir / "BepInEx/config/com.kokokoshka.vroidstudiomcp.servers.json"
+        self.companion = HOST / "plugins/VroidLiteCodexCompanion.dll"
+        self.servers_cfg = HOST / "config/com.kokokoshka.vroidstudiomcp.servers.json"
 
         self.idle_timeout_s = int(
-            idle_timeout_s if idle_timeout_s is not None else os.environ.get("VROID_LITE_IDLE_SEC", "300")
+            idle_timeout_s if idle_timeout_s is not None else os.environ.get("VROID_LITE_CODEX_IDLE_SEC", "300")
         )
         self.lock = threading.RLock()
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -144,7 +145,6 @@ class StudioBridge:
         self.tcp_port = self.mcp_port = self.lite_port = 0
         self.mcp_url = self.lite_url = ""
         self.protocol_version = "2025-06-18"
-        self.req_id = 0
 
         self.temp_dir: Path | None = None
         self.current_path: Path | None = None
@@ -154,7 +154,6 @@ class StudioBridge:
         self.quality = {"render_scale": 1.0, "msaa_samples": 2}
         self.cache: dict[tuple, object] = {}
         self.last_use = 0.0
-        self._recent_owned: set[str] = set()
 
     def _is_alive(self) -> bool:
         if not self.process:
@@ -227,12 +226,14 @@ class StudioBridge:
         if not self.plugin.is_file():
             raise BridgeError(f"VroidStudioMcp.dll not found at {self.plugin}")
 
-        self.temp_dir = Path(tempfile.mkdtemp(prefix="vroid-lite-"))
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="vroid-lite-codex-"))
         self.tcp_port, self.mcp_port, self.lite_port = _free_ports(3)
         self.mcp_url = f"http://127.0.0.1:{self.mcp_port}/mcp"
         self.lite_url = f"http://127.0.0.1:{self.lite_port}"
 
-        self.servers_cfg.parent.mkdir(parents=True, exist_ok=True)
+        prepare(self.studio_dir)
+        if not self.companion.is_file():
+            raise BridgeError("Build VroidLiteCodexCompanion.dll first (setup.ps1).")
         self.servers_cfg.write_text(
             json.dumps(
                 {
@@ -253,9 +254,9 @@ class StudioBridge:
             encoding="utf-8",
         )
 
-        self.desktop_name = "VRoidLite_" + uuid.uuid4().hex
+        self.desktop_name = "VRoidLiteCodex_" + uuid.uuid4().hex
         self.desktop = win32service.CreateDesktop(self.desktop_name, 0, win32con.GENERIC_ALL, None)
-        self.job = win32job.CreateJobObject(None, "Local\\VRoidLiteJob_" + uuid.uuid4().hex)
+        self.job = win32job.CreateJobObject(None, "Local\\VRoidLiteCodexJob_" + uuid.uuid4().hex)
         limits = win32job.QueryInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation)
         limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation, limits)
@@ -267,9 +268,11 @@ class StudioBridge:
 
         args = [
             str(self.exe),
+            "--doorstop-target-assembly", str(HOST / "core/BepInEx.Unity.IL2CPP.dll"),
+            "-vroidLiteCodexHome", str(Path(os.environ.get("VROID_LITE_CODEX_PROFILE_DIR", HOST.parent / "profile")).resolve()),
             "-logFile",
             str(self.temp_dir / "studio.log"),
-            "-vroidLitePort",
+            "-vroidLiteCodexPort",
             str(self.lite_port),
         ]
         cmd = subprocess.list2cmdline(args)
@@ -314,6 +317,9 @@ class StudioBridge:
                             },
                             timeout=3.0,
                         )
+                        with self.http.open(self.lite_url+"/health",timeout=2) as health:
+                            if json.load(health).get("companion")!="vroid-lite-codex":
+                                raise BridgeError("The private Codex companion did not start")
                         self.protocol_version = info.get("protocolVersion", "2025-06-18")
                         self._mcp_rpc("notifications/initialized", {}, timeout=3.0, notification=True)
                         self._minimize()
@@ -326,7 +332,7 @@ class StudioBridge:
                         threading.Thread(
                             target=self._idle_reaper,
                             args=(self.pid,),
-                            name="vroid-lite-reaper",
+                            name="vroid-lite-codex-reaper",
                             daemon=True,
                         ).start()
                         return
@@ -344,7 +350,7 @@ class StudioBridge:
             with self.lock:
                 if self.pid != pid or not self._is_alive():
                     return
-                if time.monotonic() - self.last_use >= self.idle_timeout_s:
+                if not self.dirty and time.monotonic() - self.last_use >= self.idle_timeout_s:
                     self.close()
                     return
 
@@ -368,7 +374,6 @@ class StudioBridge:
                     with contextlib.suppress(Exception):
                         self.desktop.CloseDesktop()
                     self.desktop = None
-                self._clean_recent_temp_entries()
                 if self.temp_dir and self.temp_dir.exists():
                     import shutil
 
@@ -382,36 +387,12 @@ class StudioBridge:
                 self.working_path = None
                 self.cache.clear()
 
-    def _clean_recent_temp_entries(self) -> None:
-        """Remove any temporary shadow paths created by this session from Studio's recent file list."""
-        if not self._recent_owned:
-            return
-        owned = set(self._recent_owned)
-        self._recent_owned.clear()
-        hist = Path.home() / "AppData/LocalLow/pixiv/VRoid Studio/file_access_history.json"
-        if not hist.is_file():
-            return
-        with contextlib.suppress(Exception):
-            raw = hist.read_bytes()
-            has_bom = raw.startswith(b"\xef\xbb\xbf")
-            obj = json.loads(raw.decode("utf-8-sig"))
-            paths = obj.get("Paths")
-            if isinstance(paths, list):
-                kept = [p for p in paths if os.path.normcase(os.path.normpath(p)) not in owned]
-                if len(kept) != len(paths):
-                    obj["Paths"] = kept
-                    out = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
-                    if has_bom:
-                        out = b"\xef\xbb\xbf" + out
-                    hist.write_bytes(out)
-
     # ---------- Upstream MCP HTTP RPC ----------
 
     def _mcp_rpc(self, method: str, params: dict, *, timeout: float = 90.0, notification: bool = False):
-        self.req_id += 1
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
-            payload["id"] = self.req_id
+            payload["id"] = 1  # Each independent HTTP exchange has a single outstanding JSON-RPC call.
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -469,7 +450,7 @@ class StudioBridge:
             self.ensure_started()
             if not self.companion.is_file():
                 raise BridgeError(
-                    f"VroidLiteCompanion.dll not installed in {self.companion.parent}. Run `python build_companion.py` first."
+                    f"VroidLiteCodexCompanion.dll not installed in {self.companion.parent}. Run `python build_companion.py` first."
                 )
             url = f"{self.lite_url}/{endpoint.lstrip('/')}"
             body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
@@ -498,11 +479,11 @@ class StudioBridge:
 
     # ---------- High-level helpers ----------
 
-    def invalidate_cache(self, section: str | None = None) -> None:
+    def invalidate_cache(self, section: str | None = None, *, keep_categories: bool = False) -> None:
         if section is None:
             self.cache.clear()
         else:
-            for k in [k for k in self.cache if len(k) >= 2 and k[1] == section]:
+            for k in [k for k in self.cache if len(k) >= 2 and k[1] == section and not (keep_categories and k[0]=="categories")]:
                 self.cache.pop(k, None)
 
     def require_model(self) -> None:
@@ -522,8 +503,6 @@ class StudioBridge:
             st = self.mcp_call("state")
             if st.get("in_edit"):
                 self.mcp_call("main_menu")
-            if is_temp:
-                self._recent_owned.add(os.path.normcase(os.path.normpath(str(p))))
             self.mcp_call("open", {"path": str(p)}, timeout=90.0)
             self._minimize()
             self.in_edit = True
@@ -558,8 +537,6 @@ class StudioBridge:
             if path:
                 target = Path(path).expanduser().resolve()
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if is_temp:
-                    self._recent_owned.add(os.path.normcase(os.path.normpath(str(target))))
                 self.mcp_call("save", {"path": str(target)}, timeout=60.0)
                 if not is_temp:
                     self.current_path = target
@@ -582,7 +559,7 @@ class StudioBridge:
             if not self.dirty and self.working_path and self.working_path.is_file():
                 return self.working_path
             assert self.temp_dir is not None
-            snap = self.temp_dir / f"work-{uuid.uuid4().hex[:10]}.vroid"
+            snap = self.temp_dir / "working.vroid"
             return self.save_model(snap, is_temp=True)
 
     def resolve_section(self, name: str) -> str:
@@ -596,8 +573,7 @@ class StudioBridge:
         key = ("categories", sec)
         if refresh or key not in self.cache:
             self.require_model()
-            res = self.mcp_call("categories", {"section": sec})
-            self.cache[key] = res.get("categories", [])
+            self.cache[key] = self.companion_call("categories", {"section": sec})
         return self.cache[key]
 
     def resolve_category(self, section: str, category: str, *, refresh: bool = False) -> tuple[str, str]:
@@ -627,11 +603,11 @@ class StudioBridge:
         raise BridgeError(f"Category '{category}' not found in {sec}. Available: {names}")
 
     def get_tab(self, section: str, category: str, *, refresh: bool = False) -> tuple[str, str, dict]:
-        sec, cat = self.resolve_category(section, category, refresh=refresh)
+        sec, cat = self.resolve_category(section, category)
         key = ("tab", sec, cat)
         if refresh or key not in self.cache:
             self.require_model()
-            self.cache[key] = self.mcp_call("enter", {"section": sec, "category": cat, "view": "keep"})
+            self.cache[key] = self.companion_call("tab", {"section": sec, "category": cat, "enter": True})
         return sec, cat, self.cache[key]
 
     def get_presets(self, section: str, category: str, *, source: str = "all", refresh: bool = False) -> tuple[str, str, list[dict]]:
@@ -655,14 +631,6 @@ class StudioBridge:
                 return dict(self.quality)
             self.companion_call("quality", target)
             self.quality = target
-            # VRoid rebuilds preview RenderTexture on next model open; preserve any unsaved edits transparently!
-            if self.in_edit:
-                snap = self.ensure_disk_snapshot()
-                was_dirty = self.dirty
-                orig_path = self.current_path
-                self.open_model(snap, track_as_current=False, is_temp=True)
-                self.current_path = orig_path
-                self.dirty = was_dirty
             return dict(self.quality)
 
     def screenshot(self) -> Image.Image:

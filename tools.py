@@ -143,7 +143,7 @@ def _format_param_value(param: dict, raw_value) -> str:
     # Numeric float / combined (supports relative "+0.15" / "-0.1")
     lo = param.get("min")
     hi = param.get("max")
-    if isinstance(raw_value, str) and re.fullmatch(r"[+-]\d+(?:\.\d+)?", raw_value.strip()):
+    if isinstance(raw_value, str) and re.fullmatch(r"[+-](?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", raw_value.strip()):
         cur = float(param.get("value", 0.0))
         val = cur + float(raw_value.strip())
     else:
@@ -152,7 +152,7 @@ def _format_param_value(param: dict, raw_value) -> str:
         val = max(float(lo), val)
     if hi is not None:
         val = min(float(hi), val)
-    return f"{val:.4f}"
+    return f"{val:.9g}"
 
 
 class LiteTools:
@@ -409,6 +409,8 @@ class LiteTools:
         preset_results = []
         if ops:
             res = self.bridge.mcp_call("batch", {"operations": ops}, timeout=120.0)
+            self.bridge.dirty = True
+            self.bridge.invalidate_cache()
             for item in res:
                 if not item.get("ok"):
                     raise BridgeError(f"Preset failed: {item.get('error')}")
@@ -468,19 +470,18 @@ class LiteTools:
                     "label": pinfo.get("label"),
                     "path": pinfo.get("path"),
                     "before": pinfo.get("value"),
+                    "key": pinfo.get("key") or pinfo.get("id"),
                     "requested": formatted,
                 }
             )
 
         if param_ops:
-            res = self.bridge.mcp_call("batch", {"operations": param_ops}, timeout=120.0)
-            for item, rec in zip(res, applied_params):
-                if not item.get("ok"):
-                    raise BridgeError(f"set_param failed for {rec['path']}: {item.get('error')}")
-                rec["after"] = item.get("result", {}).get("value", rec["requested"])
             self.bridge.dirty = True
-            for sec in touched_sections:
-                self.bridge.invalidate_cache(sec)
+            try:
+                self.bridge.companion_call("set_sliders", {"ops": [op["arguments"] for op in param_ops]})
+            finally:
+                for sec in touched_sections:
+                    self.bridge.invalidate_cache(sec, keep_categories=True)
 
         saved_path = None
         if a.get("save"):
@@ -583,7 +584,7 @@ class LiteTools:
             dest = (
                 Path(a["vroid_path"]).expanduser().resolve()
                 if a.get("vroid_path")
-                else self.bridge.temp_dir / f"tex-{uuid.uuid4().hex[:10]}.vroid"
+                else self.bridge.temp_dir / "texture.vroid"
             )
             if action == "replace":
                 if not a.get("image_path"):
@@ -660,6 +661,9 @@ class LiteTools:
             name = str(a.get("name", "")).strip()
             if not name:
                 raise BridgeError("custom_item(action='create') requires `name`")
+            # Studio restores the previous tab after VRM export. AddItem needs
+            # the live destination category before it opens the template dialog.
+            self.bridge.get_tab(sec, cat, refresh=True)
             template_choice = None
             if sec == "Outfit":
                 self.bridge.companion_call("template/begin", {"index": int(a.get("template_index", 0))})

@@ -6,7 +6,6 @@ Untouched protobuf fields and unrelated ZIP entries are preserved byte-for-byte.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -204,21 +203,14 @@ def _public(row: dict) -> dict:
 def _resolve_layer(layers: list[dict], layer_id: str | None = None, part: str | None = None, name: str | None = None) -> dict:
     cand = layers
     if layer_id:
-        exact = [r for r in cand if r["layer_id"] == layer_id]
-        if len(exact) == 1:
-            return exact[0]
-        if exact:
-            cand = exact
+        cand = [r for r in cand if r["layer_id"] == layer_id]
     if part:
         pf = part.casefold()
-        sub = [r for r in cand if pf == r["part_id"].casefold() or pf == r["part"].casefold() or pf in r["part_id"].casefold()]
-        if sub:
-            cand = sub
+        exact = [r for r in cand if pf in (r["part_id"].casefold(),r["part"].casefold())]
+        cand = exact or [r for r in cand if pf in r["part_id"].casefold()]
     if name:
         nf = name.casefold()
-        sub = [r for r in cand if nf == r["name"].casefold()] or [r for r in cand if nf in r["name"].casefold()]
-        if sub:
-            cand = sub
+        cand = [r for r in cand if nf == r["name"].casefold()] or [r for r in cand if nf in r["name"].casefold()]
     if len(cand) == 1:
         return cand[0]
     if not cand:
@@ -297,7 +289,6 @@ def replace_layer(
         **_public(row),
         "saved_vroid": str(out),
         "replaced_bytes": len(png_bytes),
-        "sha256": hashlib.sha256(png_bytes).hexdigest(),
     }
 
 

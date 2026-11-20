@@ -1,7 +1,7 @@
 param(
     [switch]$Register,
-    [string]$StudioDir = 'D:\youxi\zjs\vroid-studio-mcp\.runtime\Studio-2.16.0',
-    [string]$ServerName = 'vroid-lite'
+    [string]$StudioDir = $(if ($env:VROID_LITE_CODEX_STUDIO_DIR) { $env:VROID_LITE_CODEX_STUDIO_DIR } else { 'D:\youxi\zjs\vroid-studio-mcp\.runtime\Studio-2.16.0' }),
+    [string]$ServerName = 'vroid-lite-a'
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -24,8 +24,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Companion DLL build failed.' }
 
 if ($Register) {
     $entrypoint = Join-Path $root 'server.py'
-    & codex.cmd mcp add $ServerName --env "VROID_LITE_STUDIO_DIR=$StudioDir" -- $python -u -X utf8 $entrypoint
+    & codex.cmd mcp add $ServerName --env "VROID_LITE_CODEX_STUDIO_DIR=$StudioDir" -- $python -u -X utf8 $entrypoint
     if ($LASTEXITCODE -ne 0) { throw "Codex MCP registration failed for '$ServerName'." }
     Write-Host "Registered MCP server '$ServerName' in Codex."
 }
-Write-Host "vroid-mcp-lite setup complete."
+Write-Host "vroid-lite-codex setup complete."
