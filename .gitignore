@@ -5,3 +5,13 @@ viewer/node_modules/
 runs/
 verification/
 示例交付/
+
+# Local VRoid Studio, companion builds, and editable model data
+.host/
+.studio/
+.branches/
+.*.branches/
+*.py[cod]
+*.vroid
+*.vrm
+*.vroidcustomitem
